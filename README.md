@@ -113,7 +113,7 @@ docker run -d \
    - **发布标签**：自动推送对应版本标签 `<仓库>:<IMMICH_VERSION>`（含 `linux/amd64,linux/arm64` 多架构）及各变体后缀标签（**默认不推送 `latest`**）。
 2. **手动升级 `latest` 标签**（[`.github/workflows/promote-latest.yml`](.github/workflows/promote-latest.yml)）
    - 验证版本镜像无误后，在 GitHub 仓库 **Actions -> Promote to Latest -> Run workflow** 手动触发（`version` 留空默认读取 `Dockerfile` 中的 `IMMICH_VERSION`，支持 `variants`、`promote_dockerhub`、`promote_aliyun` 选择）。
-   - 通过 `docker buildx imagetools create` 直接将已发布的版本清单升级为 `latest` / `latest-<variant>`，无需重新构建。
+   - 通过 `docker buildx imagetools create` 直接将已发布的版本清单升级为 `latest` / `<variant>-latest`（如 `arm-latest`、`cuda-latest`、`openvino-latest`、`rocm-latest`、`rknn-latest`、`armnn-latest`），无需重新构建。
 
 - **前置配置**：在 GitHub 仓库 `Settings -> Secrets and variables -> Actions` 中配置：
   - **Secrets**：

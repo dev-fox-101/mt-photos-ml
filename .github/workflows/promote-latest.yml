@@ -263,11 +263,13 @@ jobs:
             while IFS= read -r VARIANT; do
               [ -z "$VARIANT" ] && continue
               TAG_SUFFIX=""
+              DST_TAG="latest"
               if [ "$VARIANT" != "cpu" ]; then
                 TAG_SUFFIX="-${VARIANT}"
+                DST_TAG="${VARIANT}-latest"
               fi
               SRC_REF="${REPO}:${SOURCE_VERSION}${TAG_SUFFIX}"
-              DST_REF="${REPO}:latest${TAG_SUFFIX}"
+              DST_REF="${REPO}:${DST_TAG}"
               docker buildx imagetools create -t "${DST_REF}" "${SRC_REF}"
               DIGEST="$(docker buildx imagetools inspect "${DST_REF}" | awk '/^Digest:/{print $2; exit}')"
               SUMMARY_ROWS="${SUMMARY_ROWS}| \`${VARIANT}\` | \`${SRC_REF}\` | \`${DST_REF}\` | \`${DIGEST:-N/A}\` |"$'\n'
