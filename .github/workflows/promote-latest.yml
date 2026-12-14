@@ -222,14 +222,26 @@ jobs:
 
               SRC_REF="${REPO}:${SOURCE_VERSION}${TAG_SUFFIX}"
               echo "Inspecting ${SRC_REF}"
-              INSPECT_OUTPUT="$(docker buildx imagetools inspect "${SRC_REF}")"
-              printf '%s\n' "${INSPECT_OUTPUT}"
+              INSPECT_JSON="$(docker buildx imagetools inspect "${SRC_REF}" --format '{{json .}}')"
+              PLATFORMS="$(printf '%s\n' "${INSPECT_JSON}" | jq -r '
+                if ((.manifest.manifests // []) | length) > 0 then
+                  .manifest.manifests[]
+                  | select(.platform.os != null and .platform.os != "unknown" and .platform.architecture != null and .platform.architecture != "unknown")
+                  | "\(.platform.os)/\(.platform.architecture)"
+                elif .image.os != null and .image.architecture != null then
+                  "\(.image.os)/\(.image.architecture)"
+                else
+                  empty
+                end
+              ')"
+              echo "Detected platforms for ${SRC_REF}:"
+              printf '%s\n' "${PLATFORMS}"
 
-              if [ "${EXPECT_AMD64}" = "true" ] && ! printf '%s\n' "${INSPECT_OUTPUT}" | grep -Eq '^[[:space:]]*Platform:[[:space:]]*linux/amd64([[:space:]]|$)'; then
+              if [ "${EXPECT_AMD64}" = "true" ] && ! printf '%s\n' "${PLATFORMS}" | grep -Eq '^linux/amd64$'; then
                 echo "::error::${SRC_REF} is missing linux/amd64 manifest; refusing to promote."
                 exit 1
               fi
-              if [ "${EXPECT_ARM64}" = "true" ] && ! printf '%s\n' "${INSPECT_OUTPUT}" | grep -Eq '^[[:space:]]*Platform:[[:space:]]*linux/arm64(/v8)?([[:space:]]|$)'; then
+              if [ "${EXPECT_ARM64}" = "true" ] && ! printf '%s\n' "${PLATFORMS}" | grep -Eq '^linux/arm64(/v8)?$'; then
                 echo "::error::${SRC_REF} is missing linux/arm64 manifest; refusing to promote."
                 exit 1
               fi
