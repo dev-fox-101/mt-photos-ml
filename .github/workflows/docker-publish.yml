@@ -42,8 +42,6 @@ jobs:
       should_push: ${{ steps.targets.outputs.should_push }}
       login_dockerhub: ${{ steps.targets.outputs.login_dockerhub }}
       login_aliyun: ${{ steps.targets.outputs.login_aliyun }}
-      aliyun_registry_host: ${{ steps.targets.outputs.aliyun_registry_host }}
-      images: ${{ steps.targets.outputs.images }}
 
     steps:
       - name: Checkout repository
@@ -238,16 +236,15 @@ jobs:
             echo "should_push=${SHOULD_PUSH}"
             echo "login_dockerhub=${HAS_DOCKERHUB_CREDS}"
             echo "login_aliyun=${LOGIN_ALIYUN}"
-            echo "aliyun_registry_host=${ALIYUN_HOST}"
-            echo "images<<EOF_IMAGES"
-            printf '%s\n' "${IMAGES[@]}"
-            echo "EOF_IMAGES"
           } >> "$GITHUB_OUTPUT"
 
   build-and-push:
     name: Build (${{ matrix.variant }})
     needs: prepare
     runs-on: ubuntu-latest
+    env:
+      DOCKERHUB_REPO: ${{ vars.DOCKERHUB_REPO || 'devfox101/mt-photos-ml' }}
+      ALIYUN_REGISTRY_REPO: ${{ vars.ALIYUN_REGISTRY_REPO || 'registry.cn-hangzhou.aliyuncs.com/mtphotos/mt-photos-ml' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
@@ -255,6 +252,37 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Resolve target images
+        id: targets
+        shell: bash
+        env:
+          PUSH_DOCKERHUB: ${{ inputs.push_dockerhub }}
+          PUSH_ALIYUN: ${{ inputs.push_aliyun }}
+        run: |
+          set -euo pipefail
+          NORMALIZED_DOCKERHUB_REPO="$(printf '%s' "${DOCKERHUB_REPO}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
+          NORMALIZED_ALIYUN_REPO="$(printf '%s' "${ALIYUN_REGISTRY_REPO}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
+
+          IMAGES=()
+          if [ "${PUSH_DOCKERHUB}" = "true" ]; then
+            IMAGES+=("${NORMALIZED_DOCKERHUB_REPO}")
+          fi
+          ALIYUN_HOST=""
+          if [ "${PUSH_ALIYUN}" = "true" ]; then
+            IMAGES+=("${NORMALIZED_ALIYUN_REPO}")
+            ALIYUN_HOST="${NORMALIZED_ALIYUN_REPO%%/*}"
+          fi
+          if [ "${#IMAGES[@]}" -eq 0 ]; then
+            IMAGES+=("${NORMALIZED_DOCKERHUB_REPO}")
+          fi
+
+          {
+            echo "aliyun_registry_host=${ALIYUN_HOST}"
+            echo "images<<EOF_IMAGES"
+            printf '%s\n' "${IMAGES[@]}"
+            echo "EOF_IMAGES"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -270,7 +298,7 @@ jobs:
         if: ${{ needs.prepare.outputs.login_aliyun == 'true' }}
         uses: docker/login-action@v4
         with:
-          registry: ${{ needs.prepare.outputs.aliyun_registry_host }}
+          registry: ${{ steps.targets.outputs.aliyun_registry_host }}
           username: ${{ secrets.ALIYUN_REGISTRY_USERNAME }}
           password: ${{ secrets.ALIYUN_REGISTRY_PASSWORD }}
 
@@ -278,7 +306,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ${{ needs.prepare.outputs.images }}
+          images: ${{ steps.targets.outputs.images }}
           tags: |
             type=raw,value=${{ needs.prepare.outputs.immich_version }}${{ matrix.tag_suffix }}
 
