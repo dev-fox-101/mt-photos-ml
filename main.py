@@ -2,42 +2,44 @@ import asyncio
 import gc
 import os
 import signal
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from functools import partial
 from io import BytesIO
-from typing import Any, AsyncGenerator, Callable, Iterator
+from typing import Any, AsyncGenerator, Callable
 from zipfile import BadZipFile
 
 import cv2
 import numpy as np
 import orjson
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse, ORJSONResponse, PlainTextResponse
-from numpy.typing import NDArray
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from onnxruntime.capi.onnxruntime_pybind11_state import InvalidProtobuf, NoSuchFile
 from PIL import Image
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from starlette.formparsers import MultiPartParser
 
-from immich_ml.models import get_model_deps
-from immich_ml.models.base import InferenceModel
-from immich_ml.models.transforms import decode_cv2, decode_pil, pil_to_cv2, serialize_np_array
+from immich_ml import allocator
+from immich_ml.models.base import InferenceEntry, InferenceModel
+from immich_ml.models.transforms import decode_pil
+from immich_ml.sessions.ort import flush_denormals
 
 from .config import PreloadModelData, log, settings
 from .models.cache import ModelCache
+from .pipeline import Clip, FacialRecognition, Ocr, PipelineRequest, Slot
 from .schemas import (
-    InferenceEntries,
-    InferenceEntry,
+    FaceDetectionOptions,
+    FaceRecognitionOptions,
     InferenceResponse,
     ModelFormat,
     ModelIdentity,
     ModelTask,
-    ModelType,
-    PipelineRequest,
-    T,
+    Options,
+    TextDetectionOptions,
+    TextRecognitionOptions,
+    TextualOptions,
+    VisualOptions,
 )
 
 # API 认证密钥
@@ -52,16 +54,24 @@ face_recognition_model_name = os.getenv("FACE_RECOGNITION_MODEL_NAME", "buffalo_
 face_min_score = float(os.getenv("FACE_MIN_SCORE", "0.65"))
 
 
+class ORJSONResponse(JSONResponse):
+    def render(self, content: Any) -> bytes:
+        return orjson.dumps(content, option=orjson.OPT_SERIALIZE_NUMPY)
+
+
 class ClipTxtRequest(BaseModel):
     text: str
 
+
+PIPELINE_REQUEST = TypeAdapter(PipelineRequest)
 MultiPartParser.spool_max_size = 2**26  # spools to disk if payload is 64 MiB or larger
 
-model_cache = ModelCache(revalidate=settings.model_ttl > 0)
+model_cache = ModelCache()
 thread_pool: ThreadPoolExecutor | None = None
-lock = threading.Lock()
+MODEL_FILE_ERRORS = (InvalidProtobuf, NoSuchFile)
 active_requests = 0
 last_called: float | None = None
+release: asyncio.TimerHandle | None = None
 
 
 @asynccontextmanager
@@ -75,111 +85,86 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
     )
 
     try:
+        flush_denormals()  # for work that runs on the event loop's own thread
         if settings.request_threads > 0:
             # asyncio is a huge bottleneck for performance, so we use a thread pool to run blocking code
-            thread_pool = ThreadPoolExecutor(settings.request_threads) if settings.request_threads > 0 else None
+            thread_pool = ThreadPoolExecutor(settings.request_threads, initializer=flush_denormals)
             log.info(f"Initialized request thread pool with {settings.request_threads} threads.")
         if settings.model_ttl > 0 and settings.model_ttl_poll_s > 0:
             asyncio.ensure_future(idle_shutdown_task())
         if settings.preload is not None:
             await preload_models(settings.preload)
+            allocator.release()
         yield
     finally:
         log.handlers.clear()
-        for model in model_cache.cache._cache.values():
-            del model
+        model_cache.clear()
         if thread_pool is not None:
             thread_pool.shutdown()
         gc.collect()
 
 
 async def preload_models(preload: PreloadModelData) -> None:
-    log.info(f"Preloading models: clip:{preload.clip} facial_recognition:{preload.facial_recognition}")
-
-    async def load_models(model_string: str, model_type: ModelType, model_task: ModelTask) -> None:
-        for model_name in model_string.split(","):
-            model_name = model_name.strip()
-            model = await model_cache.get(model_name, model_type, model_task)
-            await load(model)
-
-    if preload.clip.textual is not None:
-        await load_models(preload.clip.textual, ModelType.TEXTUAL, ModelTask.SEARCH)
-
-    if preload.clip.visual is not None:
-        await load_models(preload.clip.visual, ModelType.VISUAL, ModelTask.SEARCH)
-
-    if preload.facial_recognition.detection is not None:
-        await load_models(
-            preload.facial_recognition.detection,
-            ModelType.DETECTION,
-            ModelTask.FACIAL_RECOGNITION,
-        )
-
-    if preload.facial_recognition.recognition is not None:
-        await load_models(
-            preload.facial_recognition.recognition,
-            ModelType.RECOGNITION,
-            ModelTask.FACIAL_RECOGNITION,
-        )
-
-    if preload.ocr.detection is not None:
-        await load_models(
-            preload.ocr.detection,
-            ModelType.DETECTION,
-            ModelTask.OCR,
-        )
-
-    if preload.ocr.recognition is not None:
-        await load_models(
-            preload.ocr.recognition,
-            ModelType.RECOGNITION,
-            ModelTask.OCR,
-        )
-
-    if preload.clip_fallback is not None:
-        log.warning(
-            "Deprecated env variable: 'MACHINE_LEARNING_PRELOAD__CLIP'. "
-            "Use 'MACHINE_LEARNING_PRELOAD__CLIP__TEXTUAL' and "
-            "'MACHINE_LEARNING_PRELOAD__CLIP__VISUAL' instead."
-        )
-
-    if preload.facial_recognition_fallback is not None:
-        log.warning(
-            "Deprecated env variable: 'MACHINE_LEARNING_PRELOAD__FACIAL_RECOGNITION'. "
-            "Use 'MACHINE_LEARNING_PRELOAD__FACIAL_RECOGNITION__DETECTION' and "
-            "'MACHINE_LEARNING_PRELOAD__FACIAL_RECOGNITION__RECOGNITION' instead."
-        )
+    requests = [
+        *(PipelineRequest(clip=Clip(textual=Slot(name, TextualOptions()))) for name in _names(preload.clip.textual)),
+        *(PipelineRequest(clip=Clip(visual=Slot(name, VisualOptions()))) for name in _names(preload.clip.visual)),
+        *(
+            PipelineRequest(facial_recognition=FacialRecognition(detection=Slot(name, FaceDetectionOptions())))
+            for name in _names(preload.facial_recognition.detection)
+        ),
+        *(
+            PipelineRequest(facial_recognition=FacialRecognition(recognition=Slot(name, FaceRecognitionOptions())))
+            for name in _names(preload.facial_recognition.recognition)
+        ),
+        *(
+            PipelineRequest(
+                ocr=Ocr(detection=Slot(name, TextDetectionOptions(max_resolution=preload.ocr.max_resolution)))
+            )
+            for name in _names(preload.ocr.detection)
+        ),
+        *(
+            PipelineRequest(ocr=Ocr(recognition=Slot(name, TextRecognitionOptions())))
+            for name in _names(preload.ocr.recognition)
+        ),
+    ]
+    for entry in (entry for request in requests for entry in request.entries()):
+        await _preload(entry)
 
 
-def update_state() -> Iterator[None]:
-    global active_requests, last_called
+async def _preload[O: Options](entry: InferenceEntry[O]) -> None:
+    log.info(f"Preloading: {entry}")
+    model = await load(model_cache.get(entry))
+    await attempt(model, model.build, MODEL_FILE_ERRORS)
+
+
+def _names(setting: str | None) -> list[str]:
+    return [] if setting is None else [name.strip() for name in setting.split(",")]
+
+
+async def update_state() -> AsyncGenerator[None, None]:
+    global active_requests, last_called, release
     active_requests += 1
     last_called = time.time()
+    if release is not None:
+        release.cancel()
+        release = None
     try:
         yield
     finally:
         active_requests -= 1
+        if not active_requests:
+            release = asyncio.get_running_loop().call_later(5, allocator.release)
 
 
-def get_entries(entries: str = Form()) -> InferenceEntries:
+def get_entries(entries: str = Form()) -> list[InferenceEntry[Any]]:
     try:
-        request: PipelineRequest = orjson.loads(entries)
-        without_deps: list[InferenceEntry] = []
-        with_deps: list[InferenceEntry] = []
-        for task, types in request.items():
-            for type, entry in types.items():
-                parsed: InferenceEntry = {
-                    "name": entry["modelName"],
-                    "task": task,
-                    "type": type,
-                    "options": entry.get("options", {}),
-                }
-                dep = get_model_deps(parsed["name"], type, task)
-                (with_deps if dep else without_deps).append(parsed)
-        return without_deps, with_deps
-    except (orjson.JSONDecodeError, ValidationError, KeyError, AttributeError) as e:
+        found = list(PIPELINE_REQUEST.validate_json(entries).entries())
+    except (ValidationError, ValueError) as e:
         log.error(f"Invalid request format: {e}")
         raise HTTPException(422, "Invalid request format.")
+    if not found:
+        raise HTTPException(422, "No model task requested.")
+    return found
 
 
 app = FastAPI(lifespan=lifespan)
@@ -220,27 +205,27 @@ async def top_info() -> str:
 async def check_req(api_key: str = Depends(verify_header)) -> dict[str, Any]:
     """检查服务状态"""
     return {
-        'result': 'pass',
+        "result": "pass",
         "title": "mt-photos-ai服务",
         "help": "https://mtmt.tech/docs/advanced/ocr_api",
         "detector_backend": "insightface",
         "recognition_model": face_recognition_model_name,
         "facial_min_score": face_min_score,
         "facial_max_distance": 0.5,
-        "env_use_dml": False
+        "env_use_dml": False,
     }
 
 
 @app.post("/restart")
 async def restart(api_key: str = Depends(verify_header)) -> dict[str, str]:
     """重启服务接口（预留）"""
-    return {'result': 'pass'}
+    return {"result": "pass"}
 
 
 @app.post("/restart_v2")
 async def restart_v2(api_key: str = Depends(verify_header)) -> dict[str, str]:
     """重启服务接口 V2（预留）"""
-    return {'result': 'pass'}
+    return {"result": "pass"}
 
 
 def to_fixed(num: float) -> str:
@@ -254,25 +239,25 @@ def trans_ocr_result(result: Any) -> dict[str, Any]:
     scores = []
     boxes = []
     if result is None:
-        return {'texts': texts, 'scores': scores, 'boxes': boxes}
+        return {"texts": texts, "scores": scores, "boxes": boxes}
     for res_i in result:
         dt_box = res_i[0]
         box = {
-            'x': to_fixed(dt_box[0][0]),
-            'y': to_fixed(dt_box[0][1]),
-            'width': to_fixed(dt_box[1][0] - dt_box[0][0]),
-            'height': to_fixed(dt_box[2][1] - dt_box[0][1])
+            "x": to_fixed(dt_box[0][0]),
+            "y": to_fixed(dt_box[0][1]),
+            "width": to_fixed(dt_box[1][0] - dt_box[0][0]),
+            "height": to_fixed(dt_box[2][1] - dt_box[0][1]),
         }
         boxes.append(box)
         texts.append(res_i[1])
         scores.append(f"{res_i[2]:.2f}")
-    return {'texts': texts, 'scores': scores, 'boxes': boxes}
+    return {"texts": texts, "scores": scores, "boxes": boxes}
 
 
 @app.post("/ocr", dependencies=[Depends(update_state)])
 async def ocr_endpoint(
-        file: bytes = File(..., description="Image file"),
-        api_key: str = Depends(verify_header)
+    file: bytes = File(..., description="Image file"),
+    api_key: str = Depends(verify_header),
 ) -> dict[str, Any]:
     """OCR 文字识别接口"""
     image_bytes = file
@@ -281,35 +266,31 @@ async def ocr_endpoint(
         nparr = np.frombuffer(image_bytes, np.uint8)
         img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
         if img is None:
-            return {'result': [], 'msg': 'Invalid image format'}
+            return {"result": [], "msg": "Invalid image format"}
         height, width, _ = img.shape
         if width > 10000 or height > 10000:
-            return {'result': [], 'msg': 'height or width out of range'}
+            return {"result": [], "msg": "height or width out of range"}
 
         # 使用 predict 逻辑进行 OCR
-        pil_img = Image.open(BytesIO(image_bytes))
-        pil_img.load()
-        if pil_img.mode != 'RGB':
-            pil_img = pil_img.convert('RGB')
+        pil_img = await run(lambda: decode_pil(image_bytes))
 
         # 构建 OCR pipeline 请求
-        ocr_request: PipelineRequest = {
-            ModelTask.OCR: {
-                ModelType.DETECTION: {"modelName": ocr_model_name, "options": {}},
-                ModelType.RECOGNITION: {"modelName": ocr_model_name, "options": {}}
-            }
-        }
+        ocr_request = PipelineRequest(
+            ocr=Ocr(
+                detection=Slot(ocr_model_name, TextDetectionOptions()),
+                recognition=Slot(ocr_model_name, TextRecognitionOptions()),
+            )
+        )
 
-        entries = parse_pipeline_request(ocr_request)
+        entries = list(ocr_request.entries())
         response = await run_inference(pil_img, entries)
 
         # 转换结果为 server.py 格式
-        if ModelTask.OCR in response:
-            ocr_output = response[ModelTask.OCR]
+        if ModelTask.OCR.value in response:
+            ocr_output = response[ModelTask.OCR.value]
             if isinstance(ocr_output, dict):
                 result_list = []
                 texts = ocr_output.get("text", [])
-                box_scores = ocr_output.get("boxScore", np.array([]))
                 text_scores = ocr_output.get("textScore", np.array([]))
                 boxes = ocr_output.get("box", np.array([]))
 
@@ -320,7 +301,6 @@ async def ocr_endpoint(
                         if i < len(boxes_reshaped):
                             box = boxes_reshaped[i]
                             score = float(text_scores[i]) if i < len(text_scores) else 0.0
-                            box_score = float(box_scores[i]) if i < len(box_scores) else 0.0
                             # 转换为 [[x1,y1],[x2,y2],[x3,y3],[x4,y4]] 格式
                             box_formatted = [[float(box[j][0] * width), float(box[j][1] * height)] for j in range(4)]
                             result_list.append([box_formatted, text, score])
@@ -328,35 +308,18 @@ async def ocr_endpoint(
                 # 按 Y 坐标排序（从上到下）
                 result_list.sort(key=lambda x: x[0][0][1])
                 formatted_result = trans_ocr_result(result_list)
-                return {'result': formatted_result}
+                return {"result": formatted_result}
 
-        return {'result': {'texts': [], 'scores': [], 'boxes': []}}
+        return {"result": {"texts": [], "scores": [], "boxes": []}}
     except Exception as e:
         log.error(f"OCR error: {e}")
-        return {'result': [], 'msg': str(e)}
-
-
-def parse_pipeline_request(request: PipelineRequest) -> InferenceEntries:
-    """解析 pipeline 请求为 inference entries"""
-    without_deps: list[InferenceEntry] = []
-    with_deps: list[InferenceEntry] = []
-    for task, types in request.items():
-        for type, entry in types.items():
-            parsed: InferenceEntry = {
-                "name": entry["modelName"],
-                "task": task,
-                "type": type,
-                "options": entry.get("options", {}),
-            }
-            dep = get_model_deps(parsed["name"], type, task)
-            (with_deps if dep else without_deps).append(parsed)
-    return without_deps, with_deps
+        return {"result": [], "msg": str(e)}
 
 
 @app.post("/clip/img", dependencies=[Depends(update_state)])
 async def clip_process_image(
-        file: bytes = File(..., description="Image file"),
-        api_key: str = Depends(verify_header)
+    file: bytes = File(..., description="Image file"),
+    api_key: str = Depends(verify_header),
 ) -> dict[str, Any]:
     """CLIP 图像编码接口"""
     image_bytes = file
@@ -365,84 +328,80 @@ async def clip_process_image(
         nparr = np.frombuffer(image_bytes, np.uint8)
         img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
         if img is None:
-            return {'result': [], 'msg': 'Invalid image format'}
+            return {"result": [], "msg": "Invalid image format"}
 
         # 解码 PIL 图像
         pil_img = await run(lambda: decode_pil(image_bytes))
 
         # 构建 CLIP visual pipeline 请求
-        clip_request: PipelineRequest = {
-            ModelTask.SEARCH: {
-                ModelType.VISUAL: {"modelName": clip_visual_model_name, "options": {}}
-            }
-        }
+        clip_request = PipelineRequest(
+            clip=Clip(visual=Slot(clip_visual_model_name, VisualOptions()))
+        )
 
-        entries = parse_pipeline_request(clip_request)
+        entries = list(clip_request.entries())
         response = await run_inference(pil_img, entries)
 
         # 解析 embedding 结果
-        if ModelTask.SEARCH in response:
-            embedding_str = response[ModelTask.SEARCH]
+        if ModelTask.SEARCH.value in response:
+            embedding_str = response[ModelTask.SEARCH.value]
             if isinstance(embedding_str, str):
                 embedding = orjson.loads(embedding_str)
                 # 格式化为 server.py 的返回格式
-                return {'result': ["{:.16f}".format(vec) for vec in embedding]}
+                return {"result": ["{:.16f}".format(vec) for vec in embedding]}
 
-        return {'result': []}
+        return {"result": []}
     except Exception as e:
         log.error(f"CLIP image error: {e}")
-        return {'result': [], 'msg': str(e)}
+        return {"result": [], "msg": str(e)}
 
 
 @app.post("/clip/txt", dependencies=[Depends(update_state)])
 async def clip_process_txt(
-        request: ClipTxtRequest,
-        api_key: str = Depends(verify_header)
+    request: ClipTxtRequest,
+    api_key: str = Depends(verify_header),
 ) -> dict[str, Any]:
     """CLIP 文本编码接口"""
     try:
         text = request.text
 
         # 构建 CLIP textual pipeline 请求
-        clip_request: PipelineRequest = {
-            ModelTask.SEARCH: {
-                ModelType.TEXTUAL: {"modelName": clip_textual_model_name, "options": {}}
-            }
-        }
+        clip_request = PipelineRequest(
+            clip=Clip(textual=Slot(clip_textual_model_name, TextualOptions()))
+        )
 
-        entries = parse_pipeline_request(clip_request)
+        entries = list(clip_request.entries())
         response = await run_inference(text, entries)
 
         # 解析 embedding 结果
-        if ModelTask.SEARCH in response:
-            embedding_str = response[ModelTask.SEARCH]
+        if ModelTask.SEARCH.value in response:
+            embedding_str = response[ModelTask.SEARCH.value]
             if isinstance(embedding_str, str):
                 embedding = orjson.loads(embedding_str)
                 # 格式化为 server.py 的返回格式
-                return {'result': ["{:.16f}".format(vec) for vec in embedding]}
+                return {"result": ["{:.16f}".format(vec) for vec in embedding]}
 
-        return {'result': []}
+        return {"result": []}
     except Exception as e:
         log.error(f"CLIP text error: {e}")
-        return {'result': [], 'msg': str(e)}
+        return {"result": [], "msg": str(e)}
 
 
 @app.post("/represent", dependencies=[Depends(update_state)])
 async def represent_endpoint(
-        file: bytes = File(..., description="Image file"),
-        content_type: str = Header(default="image/jpeg", alias="content-type"),
-        api_key: str = Depends(verify_header)
+    file: bytes = File(..., description="Image file"),
+    content_type: str = Header(default="image/jpeg", alias="content-type"),
+    api_key: str = Depends(verify_header),
 ) -> dict[str, Any]:
     """人脸识别接口"""
     image_bytes = file
     try:
         img = None
         # 处理 GIF 文件
-        if content_type == 'image/gif':
+        if content_type == "image/gif":
             with Image.open(BytesIO(image_bytes)) as pil_img:
                 if pil_img.is_animated:
                     pil_img.seek(0)
-                frame = pil_img.convert('RGB')
+                frame = pil_img.convert("RGB")
                 np_arr = np.array(frame)
                 img = cv2.cvtColor(np_arr, cv2.COLOR_RGB2BGR)
 
@@ -452,27 +411,27 @@ async def represent_endpoint(
             img = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
 
         if img is None:
-            err = f"The uploaded file is not a valid image format or is corrupted."
-            return {'result': [], 'msg': str(err)}
+            err = "The uploaded file is not a valid image format or is corrupted."
+            return {"result": [], "msg": str(err)}
 
         height, width, _ = img.shape
         if width > 10000 or height > 10000:
-            return {'result': [], 'msg': 'height or width out of range'}
+            return {"result": [], "msg": "height or width out of range"}
 
-        data = {
+        data: dict[str, Any] = {
             "detector_backend": "insightface",
-            "recognition_model": face_recognition_model_name
+            "recognition_model": face_recognition_model_name,
         }
 
         # 构建人脸识别 pipeline 请求
-        face_request: PipelineRequest = {
-            ModelTask.FACIAL_RECOGNITION: {
-                ModelType.DETECTION: {"modelName": face_detection_model_name, "options": {"minScore": face_min_score}},
-                ModelType.RECOGNITION: {"modelName": face_recognition_model_name, "options": {}}
-            }
-        }
+        face_request = PipelineRequest(
+            facial_recognition=FacialRecognition(
+                detection=Slot(face_detection_model_name, FaceDetectionOptions(min_score=face_min_score)),
+                recognition=Slot(face_recognition_model_name, FaceRecognitionOptions()),
+            )
+        )
 
-        entries = parse_pipeline_request(face_request)
+        entries = list(face_request.entries())
 
         # 将 OpenCV 图像转换为 PIL 用于推理
         pil_img = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
@@ -480,8 +439,8 @@ async def represent_endpoint(
         response = await run_inference(pil_img, entries)
 
         # 转换结果格式
-        if ModelTask.FACIAL_RECOGNITION in response:
-            faces = response[ModelTask.FACIAL_RECOGNITION]
+        if ModelTask.FACIAL_RECOGNITION.value in response:
+            faces = response[ModelTask.FACIAL_RECOGNITION.value]
             if isinstance(faces, list):
                 embedding_objs = []
                 for face in faces:
@@ -498,9 +457,9 @@ async def represent_endpoint(
                             "x": int(x1),
                             "y": int(y1),
                             "w": int(x2 - x1),
-                            "h": int(y2 - y1)
+                            "h": int(y2 - y1),
                         },
-                        "face_confidence": float(score)
+                        "face_confidence": float(score),
                     }
                     embedding_objs.append(resp_obj)
 
@@ -510,20 +469,23 @@ async def represent_endpoint(
         data["result"] = []
         return data
     except Exception as e:
-        if 'set enforce_detection' in str(e):
-            return {'result': []}
+        if "set enforce_detection" in str(e):
+            return {"result": []}
         log.error(f"Face recognition error: {e}")
-        return {'result': [], 'msg': str(e)}
+        return {"result": [], "msg": str(e)}
 
 
 @app.post("/predict", dependencies=[Depends(update_state)])
 async def predict(
-        entries: InferenceEntries = Depends(get_entries),
-        image: bytes | None = File(default=None),
-        text: str | None = Form(default=None),
+    entries: list[InferenceEntry[Any]] = Depends(get_entries),
+    image: bytes | None = File(default=None),
+    text: str | None = Form(default=None),
 ) -> Any:
     if image is not None:
-        inputs: Image.Image | str = await run(lambda: decode_pil(image))
+        decoded = await run(lambda: decode_pil(image))
+        if decoded.width == 0 or decoded.height == 0:
+            raise HTTPException(400, "Image has zero width or height")
+        inputs: Image.Image | str = decoded
     elif text is not None:
         inputs = text
     else:
@@ -532,80 +494,79 @@ async def predict(
     return ORJSONResponse(response)
 
 
-async def run_inference(payload: Image.Image | str, entries: InferenceEntries) -> InferenceResponse:
-    outputs: dict[ModelIdentity, Any] = {}
-    response: InferenceResponse = {}
+async def run_inference(payload: Image.Image | str, entries: list[InferenceEntry[Any]]) -> InferenceResponse:
+    read: set[ModelIdentity] = set()
 
-    async def _run_inference(entry: InferenceEntry) -> None:
-        model = await model_cache.get(
-            entry["name"], entry["type"], entry["task"], ttl=settings.model_ttl, **entry["options"]
-        )
-        inputs = [payload]
-        for dep in model.depends:
-            try:
-                inputs.append(outputs[dep])
-            except KeyError:
-                message = f"Task {entry['task']} of type {entry['type']} depends on output of {dep}"
-                raise HTTPException(400, message)
+    async def _run_inference[O: Options](entry: InferenceEntry[O]) -> Any:
+        model = model_cache.get(entry, ttl=settings.model_ttl)
+        read.update(model.depends)
+        if missing := [dep for dep in model.depends if dep not in runs]:
+            raise HTTPException(400, f"{entry.model.__name__} depends on output of {missing[0]}")
+        inputs = [payload, *[await runs[dep] for dep in model.depends]]
         model = await load(model)
-        output = await run(model.predict, *inputs, **entry["options"])
-        outputs[model.identity] = output
-        response[entry["task"]] = output
+        return await attempt(model, partial(model.predict, *inputs, options=entry.options), MODEL_FILE_ERRORS)
 
-    without_deps, with_deps = entries
-    await asyncio.gather(*[_run_inference(entry) for entry in without_deps])
-    if with_deps:
-        await asyncio.gather(*[_run_inference(entry) for entry in with_deps])
+    runs = {entry.model.identity: asyncio.create_task(_run_inference(entry)) for entry in entries}
+    outputs = await asyncio.gather(*runs.values(), return_exceptions=True)
+    for output in outputs:
+        if isinstance(output, BaseException):
+            raise output
+    response: InferenceResponse = {  # a task answers with the output no other model of it reads
+        entry.model.identity[1].value: output
+        for entry, output in zip(entries, outputs)
+        if entry.model.identity not in read
+    }
     if isinstance(payload, Image.Image):
         response["imageHeight"], response["imageWidth"] = payload.height, payload.width
 
     return response
 
 
-async def run(func: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+async def run[R](func: Callable[[], R]) -> R:
     if thread_pool is None:
-        return func(*args, **kwargs)
-    partial_func = partial(func, *args, **kwargs)
-    return await asyncio.get_running_loop().run_in_executor(thread_pool, partial_func)
+        return func()
+    return await asyncio.get_running_loop().run_in_executor(thread_pool, func)
 
 
-async def load(model: InferenceModel) -> InferenceModel:
-    if model.loaded:
-        return model
+async def load[O: Options](model: InferenceModel[O]) -> InferenceModel[O]:
+    if not model.loaded:
+        await attempt(model, model.load, (OSError, BadZipFile, *MODEL_FILE_ERRORS))
+    return model
 
-    def _load(model: InferenceModel) -> InferenceModel:
-        if model.load_attempts > 1:
+
+async def attempt[O: Options, R](
+    model: InferenceModel[O], func: Callable[[], R], corrupt: tuple[type[Exception], ...]
+) -> R:
+    def _attempt() -> R:
+        if not model.loaded and model.load_attempts > 1:
             raise HTTPException(500, f"Failed to load model '{model.model_name}'")
-        with lock:
-            try:
-                model.load()
-            except FileNotFoundError as e:
-                if model.model_format == ModelFormat.ONNX:
-                    raise e
-                log.warning(
-                    f"{model.model_format.upper()} is available, but model '{model.model_name}' does not support it.",
-                    exc_info=e,
-                )
-                model.model_format = ModelFormat.ONNX
-                model.load()
-        return model
+        try:
+            return func()
+        except FileNotFoundError as e:
+            if model.model_format == ModelFormat.ONNX:
+                raise e
+            log.warning(
+                f"{model.model_format.upper()} is available, but model '{model.model_name}' does not support it.",
+                exc_info=e,
+            )
+            model.unload()
+            model.model_format = ModelFormat.ONNX
+            return func()
 
     try:
-        return await run(_load, model)
-    except (OSError, InvalidProtobuf, BadZipFile, NoSuchFile):
-        log.warning(f"Failed to load {model.model_type.replace('_', ' ')} model '{model.model_name}'. Clearing cache.")
+        return await run(_attempt)
+    except corrupt as e:
+        log.warning(
+            f"Failed to load {model.model_type.replace('_', ' ')} model '{model.model_name}', clearing cache: {e}"
+        )
+        model.unload()
         model.clear_cache()
-        return await run(_load, model)
+        return await run(_attempt)
 
 
 async def idle_shutdown_task() -> None:
     while True:
-        if (
-                last_called is not None
-                and not active_requests
-                and not lock.locked()
-                and time.time() - last_called > settings.model_ttl
-        ):
+        if last_called is not None and not active_requests and time.time() - last_called > settings.model_ttl:
             log.info("Shutting down due to inactivity.")
             os.kill(os.getpid(), signal.SIGINT)
             break

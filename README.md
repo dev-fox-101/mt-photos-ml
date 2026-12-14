@@ -1,6 +1,6 @@
 # MT Photos 智能识别+人脸识别API
 
-基于 immich-machine-learning:v2.7.5 镜像构建，为MT Photos 提供CLIP识别、文本识别、人脸识别的API；
+基于 immich-machine-learning:v3.4.1 镜像构建，为MT Photos 提供CLIP识别、文本识别、人脸识别的API；
 
 修改了原始镜像中main.py部分代码，重新打包镜像覆盖/usr/src/immich_ml/main.py文件；
 
@@ -15,7 +15,7 @@
 
 镜像原始代码地址：
 
-https://github.com/immich-app/immich/tree/v2.7.5/machine-learning
+https://github.com/immich-app/immich/tree/v3.4.1/machine-learning
 
 ---
 本项目GitHub代码仓库地址：
@@ -35,16 +35,95 @@ https://hub.docker.com/r/devfox101/mt-photos-ml
 
 镜像Tags说明：
 
-- `devfox101/mt-photos-ml:v2.7.5`：x86架构的CPU处理识别任务，所有Intel、AMD 处理器都可以运行这个镜像
-- `devfox101/mt-photos-ml:v2.7.5-arm`：arm64架构的CPU处理识别任务， arm架构的nas、以及m系列芯片的mac可以运行这个镜像
-- `devfox101/mt-photos-ml:v2.7.5-cuda`：Nvidia显卡使用GPU处理识别任务，需要Nvidia显卡
-- `devfox101/mt-photos-ml:v2.7.5-openvino`：Intel CPU使用OpenVINO调用核显或者独立显卡处理识别任务
-- `devfox101/mt-photos-ml:v2.7.5-rocm`：AMD显卡使用GPU处理识别任务，需要AMD显卡
-- `devfox101/mt-photos-ml:v2.7.5-rknn`：Rockchip使用GPU处理识别任务，支持RK3566, RK3568, RK3576 and RK3588
-- `devfox101/mt-photos-ml:v2.7.5-armnn`：ARM Mali GPU使用GPU处理识别任务
+- `devfox101/mt-photos-ml:v3.4.1`：支持 `linux/amd64` 和 `linux/arm64` 多架构 CPU 处理识别任务，Intel、AMD、ARM 架构 NAS 以及 M 系列芯片 Mac 均可直接运行
+- `devfox101/mt-photos-ml:v3.4.1-arm`：`linux/arm64` 架构的 CPU 镜像（保留以兼容旧配置）
+- `devfox101/mt-photos-ml:v3.4.1-cuda`：Nvidia显卡使用GPU处理识别任务，需要Nvidia显卡
+- `devfox101/mt-photos-ml:v3.4.1-openvino`：Intel CPU使用OpenVINO调用核显或者独立显卡处理识别任务
+- `devfox101/mt-photos-ml:v3.4.1-rocm`：AMD显卡使用GPU处理识别任务，需要AMD显卡
+- `devfox101/mt-photos-ml:v3.4.1-rknn`：Rockchip使用GPU处理识别任务，支持RK3566, RK3568, RK3576 and RK3588
+- `devfox101/mt-photos-ml:v3.4.1-armnn`：ARM Mali GPU使用GPU处理识别任务
 
 详细的硬件加速配置，请查看：
 https://docs.immich.app/features/ml-hardware-acceleration/
+
+## 本地构建与运行
+
+### docker build
+
+```bash
+# 构建当前架构 CPU 镜像（默认使用 Dockerfile 中的 IMMICH_VERSION=v3.4.1）
+docker build -t mt-photos-ml:v3.4.1 .
+
+# 指定基础镜像版本构建
+docker build --build-arg IMMICH_VERSION=v3.4.1 -t mt-photos-ml:v3.4.1 .
+
+# 构建其他硬件加速或架构变体镜像（任选对应的 Dockerfile）
+docker build -f arm.Dockerfile -t mt-photos-ml:v3.4.1-arm .
+docker build -f cuda.Dockerfile -t mt-photos-ml:v3.4.1-cuda .
+docker build -f openvino.Dockerfile -t mt-photos-ml:v3.4.1-openvino .
+docker build -f rocm.Dockerfile -t mt-photos-ml:v3.4.1-rocm .
+docker build -f rknn.Dockerfile -t mt-photos-ml:v3.4.1-rknn .
+docker build -f armnn.Dockerfile -t mt-photos-ml:v3.4.1-armnn .
+```
+
+### docker run
+
+```bash
+# 运行本地构建的 CPU 镜像
+docker run -d \
+  --name mt-photos-ml \
+  --restart unless-stopped \
+  -p 8060:3003 \
+  -e API_AUTH_KEY=mt_photos_ai_extra \
+  -v /mnt/mt-photos/ml-cache:/cache \
+  mt-photos-ml:v3.4.1
+
+# 运行本地构建的 CUDA 镜像
+docker run -d \
+  --name mt-photos-ml \
+  --restart unless-stopped \
+  --gpus all \
+  -p 8060:3003 \
+  -e API_AUTH_KEY=mt_photos_ai_extra \
+  -v /mnt/mt-photos/ml-cache:/cache \
+  mt-photos-ml:v3.4.1-cuda
+
+# 运行本地构建的 OpenVINO 镜像
+docker run -d \
+  --name mt-photos-ml \
+  --restart unless-stopped \
+  --device /dev/dri:/dev/dri \
+  -p 8060:3003 \
+  -e API_AUTH_KEY=mt_photos_ai_extra \
+  -v /mnt/mt-photos/ml-cache:/cache \
+  mt-photos-ml:v3.4.1-openvino
+```
+
+启动后可访问 `http://127.0.0.1:8060/ping`（返回 `pong`）或 `http://127.0.0.1:8060/` 验证服务状态。
+
+## GitHub Actions 构建与推送
+
+项目已配置两步式手动发布工作流，支持在 GitHub 后台输入 `immich-machine-learning` 版本号并按变体并行构建，推送至 **Docker Hub**（默认 `devfox101/mt-photos-ml`）与 **阿里云镜像仓库**（默认 `registry.cn-hangzhou.aliyuncs.com/mtphotos/mt-photos-ml`）：
+
+1. **构建并推送版本镜像**（[`.github/workflows/docker-publish.yml`](.github/workflows/docker-publish.yml)）
+   - **触发时机**：在 GitHub 仓库 **Actions -> Build and Push Docker Image -> Run workflow** 手动触发：
+     - `immich_version`（可选）：指定上游基础镜像版本（如 `v3.4.1`），留空则自动读取 `Dockerfile` 中的 `IMMICH_VERSION`。
+     - `variants`（默认 `all`）：要构建的变体，支持 `all` 或逗号分隔（`cpu,arm,cuda,openvino,rocm,rknn,armnn`）。
+     - `push_dockerhub` / `push_aliyun`：勾选推送目标仓库；两者均取消勾选则仅做构建测试不推送。
+   - **发布标签**：自动推送对应版本标签 `<仓库>:<IMMICH_VERSION>`（含 `linux/amd64,linux/arm64` 多架构）及各变体后缀标签（**默认不推送 `latest`**）。
+2. **手动升级 `latest` 标签**（[`.github/workflows/promote-latest.yml`](.github/workflows/promote-latest.yml)）
+   - 验证版本镜像无误后，在 GitHub 仓库 **Actions -> Promote to Latest -> Run workflow** 手动触发（`version` 留空默认读取 `Dockerfile` 中的 `IMMICH_VERSION`，支持 `variants`、`promote_dockerhub`、`promote_aliyun` 选择）。
+   - 通过 `docker buildx imagetools create` 直接将已发布的版本清单升级为 `latest` / `latest-<variant>`，无需重新构建。
+
+- **前置配置**：在 GitHub 仓库 `Settings -> Secrets and variables -> Actions` 中配置：
+  - **Secrets**：
+    - `DOCKERHUB_USERNAME`：Docker Hub 用户名
+    - `DOCKERHUB_TOKEN`：Docker Hub Access Token（需具备 Read & Write 权限）
+    - `ALIYUN_REGISTRY_USERNAME`：阿里云容器镜像服务登录用户名
+    - `ALIYUN_REGISTRY_PASSWORD`：阿里云容器镜像服务登录密码（固定密码或访问凭证）
+  - **Variables（可选）**：
+    - `DOCKERHUB_REPO`：自定义 Docker Hub 推送目标仓库名（默认 `devfox101/mt-photos-ml`）
+    - `ALIYUN_REGISTRY_REPO`：自定义阿里云推送目标仓库地址（默认 `registry.cn-hangzhou.aliyuncs.com/mtphotos/mt-photos-ml`）
 
 ## 支持配置的环境变量
 
@@ -90,31 +169,31 @@ https://docs.immich.app/features/ml-hardware-acceleration/
 
 x86 CPU：
 ```bash
-docker pull devfox101/mt-photos-ml:v2.7.5
+docker pull devfox101/mt-photos-ml:v3.4.1
 
-docker run -i -p 8060:3003 -e API_AUTH_KEY=mt_photos_ai_extra -v /mnt/mt-photos/ml-cache:/cache --name mt-photos-ml --restart="unless-stopped" devfox101/mt-photos-ml:v2.7.5
+docker run -i -p 8060:3003 -e API_AUTH_KEY=mt_photos_ai_extra -v /mnt/mt-photos/ml-cache:/cache --name mt-photos-ml --restart="unless-stopped" devfox101/mt-photos-ml:v3.4.1
 ```
 
 arm64 CPU：
 ```bash
-docker pull devfox101/mt-photos-ml:v2.7.5-arm
+docker pull devfox101/mt-photos-ml:v3.4.1-arm
 
-docker run -i -p 8060:3003 -e API_AUTH_KEY=mt_photos_ai_extra -v /mnt/mt-photos/ml-cache:/cache --name mt-photos-ml --restart="unless-stopped" devfox101/mt-photos-ml:v2.7.5-arm
+docker run -i -p 8060:3003 -e API_AUTH_KEY=mt_photos_ai_extra -v /mnt/mt-photos/ml-cache:/cache --name mt-photos-ml --restart="unless-stopped" devfox101/mt-photos-ml:v3.4.1-arm
 ```
 
 
 cuda加速 ：
 ```bash
-docker pull devfox101/mt-photos-ml:v2.7.5-cuda
+docker pull devfox101/mt-photos-ml:v3.4.1-cuda
 
-docker run --gpus all -i -p 8060:3003 -e API_AUTH_KEY=mt_photos_ai_extra -v /mnt/mt-photos/ml-cache:/cache --name mt-photos-ml --restart="unless-stopped" devfox101/mt-photos-ml:v2.7.5-cuda
+docker run --gpus all -i -p 8060:3003 -e API_AUTH_KEY=mt_photos_ai_extra -v /mnt/mt-photos/ml-cache:/cache --name mt-photos-ml --restart="unless-stopped" devfox101/mt-photos-ml:v3.4.1-cuda
 ```
 
 openvino加速 ：
 ```bash
-docker pull devfox101/mt-photos-ml:v2.7.5-openvino
+docker pull devfox101/mt-photos-ml:v3.4.1-openvino
 
-docker run -i -p 8060:3003 -e API_AUTH_KEY=mt_photos_ai_extra --device /dev/dri:/dev/dri -v /mnt/mt-photos/ml-cache:/cache --name mt-photos-ml --restart="unless-stopped" devfox101/mt-photos-ml:v2.7.5-openvino
+docker run -i -p 8060:3003 -e API_AUTH_KEY=mt_photos_ai_extra --device /dev/dri:/dev/dri -v /mnt/mt-photos/ml-cache:/cache --name mt-photos-ml --restart="unless-stopped" devfox101/mt-photos-ml:v3.4.1-openvino
 ```
 
 
@@ -150,7 +229,7 @@ services:
 # 修改下面这部分：   
 # =======================     
   mtphotos_ai: 
-    image: devfox101/mt-photos-ml:v2.7.5  # tag v2.7.5可以根据运行的环境替换为 v2.7.5-arm 、 v2.7.5-cuda 、 v2.7.5-openvino
+    image: devfox101/mt-photos-ml:v3.4.1  # tag v3.4.1可以根据运行的环境替换为 v3.4.1-arm 、 v3.4.1-cuda 、 v3.4.1-openvino
 #    runtime: nvidia  # 如果需要使用cuda，就取消这一行的注释
     container_name: mtphotos_ai
     restart: always

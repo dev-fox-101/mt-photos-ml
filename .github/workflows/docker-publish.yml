@@ -1,0 +1,325 @@
+name: Build and Push Docker Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      immich_version:
+        description: '可选：覆盖 Dockerfile 中的 IMMICH_VERSION（留空则自动读取，例如 v3.4.1）'
+        required: false
+        type: string
+      variants:
+        description: '要构建的变体：all 或逗号分隔（可选：cpu,arm,cuda,openvino,rocm,rknn,armnn）'
+        required: false
+        default: 'all'
+        type: string
+      push_dockerhub:
+        description: '推送到 Docker Hub'
+        required: false
+        default: true
+        type: boolean
+      push_aliyun:
+        description: '推送到阿里云镜像仓库'
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: docker-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    env:
+      DOCKERHUB_REPO: ${{ vars.DOCKERHUB_REPO || 'devfox101/mt-photos-ml' }}
+      ALIYUN_REGISTRY_REPO: ${{ vars.ALIYUN_REGISTRY_REPO || 'registry.cn-hangzhou.aliyuncs.com/mtphotos/mt-photos-ml' }}
+    outputs:
+      immich_version: ${{ steps.version.outputs.immich_version }}
+      matrix: ${{ steps.variants.outputs.matrix }}
+      should_push: ${{ steps.targets.outputs.should_push }}
+      login_dockerhub: ${{ steps.targets.outputs.login_dockerhub }}
+      login_aliyun: ${{ steps.targets.outputs.login_aliyun }}
+      aliyun_registry_host: ${{ steps.targets.outputs.aliyun_registry_host }}
+      images: ${{ steps.targets.outputs.images }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Resolve Immich version
+        id: version
+        shell: bash
+        env:
+          INPUT_IMMICH_VERSION: ${{ inputs.immich_version }}
+        run: |
+          set -euo pipefail
+          VERSION="$(printf '%s' "${INPUT_IMMICH_VERSION:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          if [ -z "$VERSION" ]; then
+            VERSION="$(awk -F= '/^[[:space:]]*ARG[[:space:]]+IMMICH_VERSION=/{sub(/#.*/, "", $2); gsub(/["'\''[:space:]]/, "", $2); print $2; exit}' Dockerfile)"
+          fi
+          if [ -z "$VERSION" ]; then
+            echo "::error::Failed to resolve IMMICH_VERSION from Dockerfile."
+            exit 1
+          fi
+          if [ "$VERSION" = "latest" ] || [ "$VERSION" = "release" ]; then
+            echo "::error::IMMICH_VERSION cannot be '${VERSION}'. Specify a concrete version tag (e.g. v3.4.1)."
+            exit 1
+          fi
+          if ! [[ "$VERSION" =~ ^[0-9A-Za-z._-]+$ ]]; then
+            echo "::error::Invalid IMMICH_VERSION value: ${VERSION}"
+            exit 1
+          fi
+          echo "immich_version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved IMMICH_VERSION=${VERSION}"
+
+      - name: Resolve build variants
+        id: variants
+        shell: bash
+        env:
+          INPUT_VARIANTS: ${{ inputs.variants }}
+        run: |
+          set -euo pipefail
+          RAW_VARIANTS="$(printf '%s' "${INPUT_VARIANTS:-all}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+          if [ -z "$RAW_VARIANTS" ] || [ "$RAW_VARIANTS" = "all" ]; then
+            RAW_VARIANTS="cpu,arm,cuda,openvino,rocm,rknn,armnn"
+          fi
+
+          IFS=',' read -r -a REQUESTED <<< "$RAW_VARIANTS"
+          declare -A SEEN=()
+          INCLUDE_JSON="[]"
+
+          for V in "${REQUESTED[@]}"; do
+            [ -z "$V" ] && continue
+            if [ -n "${SEEN[$V]:-}" ]; then
+              continue
+            fi
+            SEEN["$V"]=1
+
+            case "$V" in
+              cpu)
+                DOCKERFILE="Dockerfile"
+                PLATFORMS="linux/amd64,linux/arm64"
+                TAG_SUFFIX=""
+                ;;
+              arm)
+                DOCKERFILE="arm.Dockerfile"
+                PLATFORMS="linux/arm64"
+                TAG_SUFFIX="-arm"
+                ;;
+              cuda)
+                DOCKERFILE="cuda.Dockerfile"
+                PLATFORMS="linux/amd64"
+                TAG_SUFFIX="-cuda"
+                ;;
+              openvino)
+                DOCKERFILE="openvino.Dockerfile"
+                PLATFORMS="linux/amd64"
+                TAG_SUFFIX="-openvino"
+                ;;
+              rocm)
+                DOCKERFILE="rocm.Dockerfile"
+                PLATFORMS="linux/amd64"
+                TAG_SUFFIX="-rocm"
+                ;;
+              rknn)
+                DOCKERFILE="rknn.Dockerfile"
+                PLATFORMS="linux/arm64"
+                TAG_SUFFIX="-rknn"
+                ;;
+              armnn)
+                DOCKERFILE="armnn.Dockerfile"
+                PLATFORMS="linux/arm64"
+                TAG_SUFFIX="-armnn"
+                ;;
+              *)
+                echo "::error::Unsupported variant '${V}'. Allowed values: all, cpu, arm, cuda, openvino, rocm, rknn, armnn."
+                exit 1
+                ;;
+            esac
+
+            INCLUDE_JSON="$(jq -c \
+              --arg variant "$V" \
+              --arg dockerfile "$DOCKERFILE" \
+              --arg platforms "$PLATFORMS" \
+              --arg tag_suffix "$TAG_SUFFIX" \
+              '. + [{variant: $variant, dockerfile: $dockerfile, platforms: $platforms, tag_suffix: $tag_suffix}]' \
+              <<< "$INCLUDE_JSON")"
+          done
+
+          if [ "$(jq 'length' <<< "$INCLUDE_JSON")" -eq 0 ]; then
+            echo "::error::No valid variants selected."
+            exit 1
+          fi
+
+          MATRIX_JSON="$(jq -c --argjson include "$INCLUDE_JSON" '{include: $include}' <<< '{}')"
+          echo "matrix=${MATRIX_JSON}" >> "$GITHUB_OUTPUT"
+          echo "Resolved matrix=${MATRIX_JSON}"
+
+      - name: Resolve targets and verify credentials
+        id: targets
+        shell: bash
+        env:
+          PUSH_DOCKERHUB: ${{ inputs.push_dockerhub }}
+          PUSH_ALIYUN: ${{ inputs.push_aliyun }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          ALIYUN_REGISTRY_USERNAME: ${{ secrets.ALIYUN_REGISTRY_USERNAME }}
+          ALIYUN_REGISTRY_PASSWORD: ${{ secrets.ALIYUN_REGISTRY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          NORMALIZED_DOCKERHUB_REPO="$(printf '%s' "${DOCKERHUB_REPO}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
+          NORMALIZED_ALIYUN_REPO="$(printf '%s' "${ALIYUN_REGISTRY_REPO}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
+
+          if [ "${PUSH_DOCKERHUB}" = "true" ] || [ "${PUSH_ALIYUN}" != "true" ]; then
+            if [ -z "${NORMALIZED_DOCKERHUB_REPO}" ] || [[ "${NORMALIZED_DOCKERHUB_REPO}" =~ [[:space:]] ]] || [[ "${NORMALIZED_DOCKERHUB_REPO}" == *"://"* ]] || [[ "${NORMALIZED_DOCKERHUB_REPO}" != */* ]]; then
+              echo "::error::Invalid DOCKERHUB_REPO '${DOCKERHUB_REPO}'. Expected '<namespace>/<repo>' without scheme or spaces."
+              exit 1
+            fi
+          fi
+
+          ALIYUN_HOST=""
+          if [ "${PUSH_ALIYUN}" = "true" ]; then
+            if [ -z "${NORMALIZED_ALIYUN_REPO}" ] || [[ "${NORMALIZED_ALIYUN_REPO}" =~ [[:space:]] ]] || [[ "${NORMALIZED_ALIYUN_REPO}" == *"://"* ]] || [[ "${NORMALIZED_ALIYUN_REPO}" != */*/* ]]; then
+              echo "::error::Invalid ALIYUN_REGISTRY_REPO '${ALIYUN_REGISTRY_REPO}'. Expected '<registry-host>/<namespace>/<repo>' without scheme or spaces."
+              exit 1
+            fi
+            ALIYUN_HOST="${NORMALIZED_ALIYUN_REPO%%/*}"
+            if [ -z "${ALIYUN_HOST}" ]; then
+              echo "::error::Failed to extract registry host from ALIYUN_REGISTRY_REPO '${ALIYUN_REGISTRY_REPO}'."
+              exit 1
+            fi
+          fi
+
+          HAS_DOCKERHUB_CREDS="false"
+          if [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ]; then
+            HAS_DOCKERHUB_CREDS="true"
+          fi
+
+          HAS_ALIYUN_CREDS="false"
+          if [ -n "${ALIYUN_REGISTRY_USERNAME:-}" ] && [ -n "${ALIYUN_REGISTRY_PASSWORD:-}" ]; then
+            HAS_ALIYUN_CREDS="true"
+          fi
+
+          if [ "${PUSH_DOCKERHUB}" = "true" ] && [ "${HAS_DOCKERHUB_CREDS}" != "true" ]; then
+            echo "::error::Missing DOCKERHUB_USERNAME or DOCKERHUB_TOKEN. Configure them in repository Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+          if [ "${PUSH_ALIYUN}" = "true" ] && [ "${HAS_ALIYUN_CREDS}" != "true" ]; then
+            echo "::error::Missing ALIYUN_REGISTRY_USERNAME or ALIYUN_REGISTRY_PASSWORD. Configure them in repository Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+          IMAGES=()
+          if [ "${PUSH_DOCKERHUB}" = "true" ]; then
+            IMAGES+=("${NORMALIZED_DOCKERHUB_REPO}")
+          fi
+          if [ "${PUSH_ALIYUN}" = "true" ]; then
+            IMAGES+=("${NORMALIZED_ALIYUN_REPO}")
+          fi
+
+          SHOULD_PUSH="false"
+          if [ "${#IMAGES[@]}" -gt 0 ]; then
+            SHOULD_PUSH="true"
+          else
+            IMAGES+=("${NORMALIZED_DOCKERHUB_REPO}")
+          fi
+
+          LOGIN_ALIYUN="false"
+          if [ "${PUSH_ALIYUN}" = "true" ]; then
+            LOGIN_ALIYUN="true"
+          fi
+
+          {
+            echo "should_push=${SHOULD_PUSH}"
+            echo "login_dockerhub=${HAS_DOCKERHUB_CREDS}"
+            echo "login_aliyun=${LOGIN_ALIYUN}"
+            echo "aliyun_registry_host=${ALIYUN_HOST}"
+            echo "images<<EOF_IMAGES"
+            printf '%s\n' "${IMAGES[@]}"
+            echo "EOF_IMAGES"
+          } >> "$GITHUB_OUTPUT"
+
+  build-and-push:
+    name: Build (${{ matrix.variant }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to Docker Hub
+        if: ${{ needs.prepare.outputs.login_dockerhub == 'true' }}
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Log in to Aliyun ACR
+        if: ${{ needs.prepare.outputs.login_aliyun == 'true' }}
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ needs.prepare.outputs.aliyun_registry_host }}
+          username: ${{ secrets.ALIYUN_REGISTRY_USERNAME }}
+          password: ${{ secrets.ALIYUN_REGISTRY_PASSWORD }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ needs.prepare.outputs.images }}
+          tags: |
+            type=raw,value=${{ needs.prepare.outputs.immich_version }}${{ matrix.tag_suffix }}
+
+      - name: Build and push Docker image
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: ${{ matrix.platforms }}
+          push: ${{ needs.prepare.outputs.should_push == 'true' }}
+          build-args: IMMICH_VERSION=${{ needs.prepare.outputs.immich_version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+
+      - name: Write job summary
+        if: ${{ success() }}
+        shell: bash
+        env:
+          IMMICH_VERSION: ${{ needs.prepare.outputs.immich_version }}
+          VARIANT: ${{ matrix.variant }}
+          DOCKERFILE: ${{ matrix.dockerfile }}
+          PLATFORMS: ${{ matrix.platforms }}
+          SHOULD_PUSH: ${{ needs.prepare.outputs.should_push }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "### Docker Build Summary (${VARIANT})"
+            echo ""
+            echo "- **IMMICH_VERSION**: \`${IMMICH_VERSION}\`"
+            echo "- **Dockerfile**: \`${DOCKERFILE}\`"
+            echo "- **Platforms**: \`${PLATFORMS}\`"
+            echo "- **Pushed**: \`${SHOULD_PUSH}\`"
+            echo "- **Digest**: \`${DIGEST:-N/A}\`"
+            echo ""
+            echo "**Tags:**"
+            echo '```'
+            echo "${TAGS}"
+            echo '```'
+            echo ""
+            echo "> \`latest\` 未自动更新；验证通过后请在 **Actions -> Promote to Latest** 手动触发升级。"
+          } >> "$GITHUB_STEP_SUMMARY"
